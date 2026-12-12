@@ -550,6 +550,15 @@ function pdfFileName(){
   return 'CET6-待攻克词表-' + d.getFullYear() + p(d.getMonth()+1) + p(d.getDate()) + '.pdf';
 }
 
+function useShareSheet(file){
+  const ua = navigator.userAgent || '';
+  const iOS = /iPad|iPhone|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+  const android = /Android/i.test(ua);
+  if(!iOS && !android) return false;            // 桌面端：直接下载
+  if(!navigator.share || !navigator.canShare) return false;
+  try{ return navigator.canShare({ files: [file] }); }catch(e){ return false; }
+}
+
 function exportPDF(){
   const btn = $('btnExport'), tip = $('exportTip');
   if(!btn || btn.disabled) return;
@@ -569,8 +578,9 @@ function exportPDF(){
       const kb = Math.round(blob.size / 1024);
       const file = new File([blob], name, { type: 'application/pdf' });
 
-      // 1) iOS Safari / Android：优先走系统分享面板，可直接「存储到文件」
-      if(navigator.canShare && navigator.canShare({ files: [file] })){
+      // 1) 仅手机端（iOS/Android）走系统分享面板；桌面端一律直接下载
+      //    原因：Windows/Mac 的 Edge/Chrome 也支持 canShare，会弹出系统「共享」面板且常常失败
+      if(useShareSheet(file)){
         navigator.share({ files: [file], title: name }).then(function(){
           if(tip){ tip.style.color = '#189b57'; tip.textContent = '已生成 ' + name + '（' + pages.length + ' 页 / ' + kb + ' KB），在分享面板里选「存储到文件」'; }
           btn.disabled = false; btn.textContent = old;
@@ -589,20 +599,21 @@ function exportPDF(){
 }
 
 function pdfDownload(blob, name, pageCount, kb, tip, btn, old){
-  let ok = false;
+  let ok = false, url = '';
   try{
-    const url = URL.createObjectURL(blob);
+    url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url; a.download = name; a.rel = 'noopener';
     a.style.display = 'none';
     document.body.appendChild(a);
     a.click();
-    setTimeout(function(){ a.remove(); URL.revokeObjectURL(url); }, 30000);
+    setTimeout(function(){ a.remove(); }, 1000);
     ok = true;
   }catch(e){ ok = false; }
   if(tip){
     tip.style.color = ok ? '#189b57' : '#d64545';
-    tip.textContent = '已生成 ' + name + '（' + pageCount + ' 页 / ' + kb + ' KB）';
+    tip.innerHTML = '已生成 ' + name + '（' + pageCount + ' 页 / ' + kb + ' KB）' + (ok ? '，已开始下载' : '') +
+      (url ? '<br><a href="' + url + '" download="' + name + '" style="color:#2f6fd0;text-decoration:underline">没反应？点这里手动保存</a>' : '');
   }
   btn.disabled = false; btn.textContent = old;
   if(IN_WX){
