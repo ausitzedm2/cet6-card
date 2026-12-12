@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231F4E79'/%3E%3Ctext x='32' y='45' font-size='38' font-family='Helvetica,Arial' font-weight='bold' fill='%23fff' text-anchor='middle'%3EC%3C/text%3E%3C/svg%3E">
+<link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231F4E79'/%3E%3Ctext x='32' y='45' font-size='38' font-family='Helvetica,Arial' font-weight='bold' fill='%23fff' text-anchor='middle'%3EC%3C/text%3E%3C/svg%3E">
 <title>CET-6 核心词快速过</title>
 <style>
 :root{
@@ -167,8 +169,9 @@ body{display:flex;justify-content:center}
     <p class="big-title center" style="font-size:20px">待攻克词表</p>
     <div class="list scroll" id="listBox"></div>
     <button class="btn primary" id="btnExport">导出这些词为 PDF（两组分开）</button>
+    <button class="btn ghost small" id="btnCopy">复制词表文字（微信里用这个）</button>
     <button class="btn ghost small" id="btnBackDone">返回</button>
-    <p class="tip">导出时选「打印」→ 双指放大预览 → 分享 → 存储为 PDF</p>
+    <p class="tip" id="exportTip">Safari 里点导出 → 选「打印」→ 双指放大预览 → 分享 → 存储为 PDF</p>
   </section>
 </div>
 
@@ -335,7 +338,49 @@ $('btnUnknown').onclick    = ()=> classify('unk');
 $('btnFamiliar').onclick   = ()=> classify('fam');
 $('btnStillNo').onclick    = ()=> classify('unk');
 $('btnToList').onclick     = ()=>{ buildList(); show('sList'); };
-$('btnExport').onclick     = ()=>{ buildList(); window.print(); };
+
+/* 微信内置浏览器不支持 window.print()，给出可用的替代路径 */
+const IN_WX = /MicroMessenger/i.test(navigator.userAgent);
+function canPrint(){
+  try { return typeof window.print === 'function' && !IN_WX; } catch(e){ return false; }
+}
+function listText(){
+  const L=[];
+  const fam_ = WORDS.filter(x=>has(fam,x.w));
+  const unk_ = WORDS.filter(x=>has(unk,x.w));
+  L.push('CET-6 过级 2000 · 待攻克词表');
+  L.push('');
+  L.push('【第一组 · 不熟】' + (fam_.length?('（'+fam_.length+' 词）'):'（空）'));
+  fam_.forEach((x,i)=>L.push((i+1)+'. '+x.w+(x.ph?' /'+x.ph+'/':'')+(x.tr?'  '+x.tr:'')));
+  L.push('');
+  L.push('【第二组 · 完全不知道】' + (unk_.length?('（'+unk_.length+' 词）'):'（空）'));
+  unk_.forEach((x,i)=>L.push((i+1)+'. '+x.w+(x.ph?' /'+x.ph+'/':'')+(x.tr?'  '+x.tr:'')));
+  return L.join('\n');
+}
+function copyText(txt){
+  const ta=document.createElement('textarea');
+  ta.value=txt; ta.style.position='fixed'; ta.style.top='-9999px'; ta.style.opacity='0';
+  document.body.appendChild(ta); ta.focus(); ta.select();
+  let ok=false;
+  try { ok=document.execCommand('copy'); } catch(e){ ok=false; }
+  if(!ok && navigator.clipboard){
+    navigator.clipboard.writeText(txt).then(()=>{}).catch(()=>{});
+    ok=true;
+  }
+  document.body.removeChild(ta);
+  return ok;
+}
+$('btnExport').onclick = ()=>{
+  buildList();
+  if(canPrint()){ window.print(); return; }
+  alert('微信里不能直接导出 PDF。\n\n两个办法：\n1）点右上角「…」→「在浏览器打开」，再点导出（Safari 里可存为 PDF）\n2）回到上一页点「复制词表文字」，粘贴到备忘录里\n\n现在为你复制词表文字。');
+  copyText(listText());
+};
+$('btnCopy').onclick = ()=>{
+  const ok = copyText(listText());
+  const tip = $('exportTip');
+  if(tip){ tip.textContent = ok ? '已复制，去微信/备忘录粘贴即可' : '复制失败，请长按下方词表手动选择'; tip.style.color = ok ? '#189b57' : '#d64545'; }
+};
 $('btnBackDone').onclick   = ()=> gotoDone();
 $('btnRedo').onclick       = ()=>{
   const set={}; fam.concat(unk).forEach(w=>set[w]=1);
