@@ -111,6 +111,7 @@ body{display:flex;justify-content:center}
     <button class="back" id="btnBack">← 上一个</button>
     <h1>CET-6 核心词</h1>
     <span class="cnt" id="cnt"></span>
+    <button class="back" id="btnList">词表</button>
   </div>
   <div id="progWrap" class="prog hidden"><i id="prog"></i></div>
 
@@ -125,6 +126,7 @@ body{display:flex;justify-content:center}
       点错可「← 上一个」回退。
     </p>
     <button class="btn primary" id="btnStart">开始过词</button>
+    <button class="btn ghost small" id="btnList2">查看我的词表 / 导出 PDF</button>
     <button class="btn ghost small" id="btnResetStart">清空记录重新开始</button>
   </section>
 
@@ -168,10 +170,10 @@ body{display:flex;justify-content:center}
   <section id="sList" class="screen hidden">
     <p class="big-title center" style="font-size:20px">待攻克词表</p>
     <div class="list scroll" id="listBox"></div>
-    <button class="btn primary" id="btnExport">导出这些词为 PDF（两组分开）</button>
-    <button class="btn ghost small" id="btnCopy">复制词表文字（微信里用这个）</button>
+    <button class="btn primary" id="btnExport">一键导出 PDF（两组分开）</button>
+    <button class="btn ghost small" id="btnCopy">复制词表文字</button>
     <button class="btn ghost small" id="btnBackDone">返回</button>
-    <p class="tip" id="exportTip">Safari 里点导出 → 选「打印」→ 双指放大预览 → 分享 → 存储为 PDF</p>
+    <p class="tip" id="exportTip">随时可导出，不用等 2000 词全部过完</p>
   </section>
 </div>
 
@@ -337,51 +339,302 @@ $('btnPass').onclick       = ()=> classify('pass');
 $('btnUnknown').onclick    = ()=> classify('unk');
 $('btnFamiliar').onclick   = ()=> classify('fam');
 $('btnStillNo').onclick    = ()=> classify('unk');
-$('btnToList').onclick     = ()=>{ buildList(); show('sList'); };
-
-/* 微信内置浏览器不支持 window.print()，给出可用的替代路径 */
+/* ============ 一键导出 PDF：canvas 排版 → JPEG → 手写 PDF ============
+   不依赖 window.print()，微信里也能生成出真实的 .pdf 文件。
+   导出随时可用，不必等 2000 词过完。 */
 const IN_WX = /MicroMessenger/i.test(navigator.userAgent);
-function canPrint(){
-  try { return typeof window.print === 'function' && !IN_WX; } catch(e){ return false; }
+const FONT = '-apple-system,"PingFang SC","Microsoft YaHei","Helvetica Neue",sans-serif';
+const PDF_PW = 595, PDF_PH = 842;      // A4，单位 pt
+const PSC = 2;                          // 2 像素 / pt ≈ 144 DPI
+const PX_W = PDF_PW * PSC, PX_H = PDF_PH * PSC;
+const PM = 56, PCW = PX_W - 2 * PM;     // 页边距、内容宽
+const ROW_H = 32, GRP_H = 44;
+
+function pdfStore(){
+  const m = wordMap();
+  return { f: fam.map(w=>m[w]).filter(Boolean), u: unk.map(w=>m[w]).filter(Boolean) };
 }
+
+function pdfBlocks(){
+  const {f,u} = pdfStore();
+  const B = [];
+  B.push({ t:'group', s:'第一组 · 不熟（'+f.length+' 词）', c:'#a8701a', bg:'#fbf2e0' });
+  if(!f.length) B.push({ t:'empty', s:'（暂无记录 · 点 👁 看释义后选「意思一致」就会进这里）' });
+  f.forEach((x,i)=>B.push({ t:'row', i:i+1, x:x }));
+  B.push({ t:'group', s:'第二组 · 完全不知道（'+u.length+' 词）', c:'#1F4E79', bg:'#e9f1f8' });
+  if(!u.length) B.push({ t:'empty', s:'（暂无记录 · 直接点 ❌ 就会进这里）' });
+  u.forEach((x,i)=>B.push({ t:'row', i:i+1, x:x }));
+  return { B:B, nf:f.length, nu:u.length };
+}
+
+function pdfPlan(B){
+  const bottom = PX_H - PM;
+  const pages = []; let cur = []; let y = PM + 104;
+  B.forEach(function(b){
+    const h = (b.t === 'row' || b.t === 'empty') ? ROW_H : GRP_H;
+    const need = (b.t === 'group') ? h + ROW_H : h;
+    if(y + need > bottom && cur.length){ pages.push(cur); cur = []; y = PM + 46; }
+    cur.push(b); y += h;
+  });
+  if(cur.length) pages.push(cur);
+  if(!pages.length) pages.push([]);
+  return pages;
+}
+
+function pdfFit(g, s, x, maxW, y){
+  s = String(s == null ? '' : s);
+  if(!s) return;
+  if(g.measureText(s).width <= maxW){ g.fillText(s, x, y); return; }
+  let lo = 0, hi = s.length;
+  while(lo < hi){
+    const mid = (lo + hi + 1) >> 1;
+    if(g.measureText(s.slice(0, mid) + '…').width <= maxW) lo = mid; else hi = mid - 1;
+  }
+  g.fillText(s.slice(0, lo) + '…', x, y);
+}
+
+function pdfFitShrink(g, s, x, maxW, y, px, weight, minPx){
+  s = String(s == null ? '' : s);
+  if(!s) return;
+  let size = px;
+  while(size > minPx){
+    g.font = (weight ? weight + ' ' : '') + size + 'px ' + FONT;
+    if(g.measureText(s).width <= maxW){ g.fillText(s, x, y); return; }
+    size -= 1;
+  }
+  g.font = (weight ? weight + ' ' : '') + minPx + 'px ' + FONT;
+  pdfFit(g, s, x, maxW, y);
+}
+
+function pdfJpeg(cv){
+  const d = cv.toDataURL('image/jpeg', 0.8);
+  const b = atob(d.slice(d.indexOf(',') + 1));
+  const u = new Uint8Array(b.length);
+  for(let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i);
+  return u;
+}
+
+function pdfRenderPages(pages, meta){
+  const out = [];
+  const pad = function(n){ return n < 10 ? '0' + n : '' + n; };
+  for(let idx = 0; idx < pages.length; idx++){
+    const cv = document.createElement('canvas');
+    cv.width = PX_W; cv.height = PX_H;
+    const g = cv.getContext('2d');
+    g.fillStyle = '#ffffff'; g.fillRect(0, 0, PX_W, PX_H);
+    g.textBaseline = 'alphabetic'; g.textAlign = 'left';
+    let y;
+    if(idx === 0){
+      g.fillStyle = '#1F4E79'; g.font = 'bold 31px ' + FONT;
+      g.fillText('CET-6 过级 2000 · 待攻克词表', PM, PM + 34);
+      g.fillStyle = '#8792a2'; g.font = '17px ' + FONT;
+      const d = new Date();
+      g.fillText('导出于 ' + d.getFullYear() + '-' + pad(d.getMonth()+1) + '-' + pad(d.getDate())
+        + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes())
+        + '　共 ' + meta.total + ' 词（不熟 ' + meta.nf + ' / 完全不知道 ' + meta.nu + '）', PM, PM + 64);
+      g.strokeStyle = '#e3e8ee'; g.lineWidth = 1;
+      g.beginPath(); g.moveTo(PM, PM + 80); g.lineTo(PX_W - PM, PM + 80); g.stroke();
+      y = PM + 104;
+    } else {
+      g.fillStyle = '#8792a2'; g.font = '16px ' + FONT;
+      g.fillText('CET-6 过级 2000 · 待攻克词表', PM, PM + 22);
+      g.textAlign = 'right';
+      g.fillText('第 ' + (idx+1) + ' / ' + pages.length + ' 页', PX_W - PM, PM + 22);
+      g.textAlign = 'left';
+      y = PM + 46;
+    }
+    const pg = pages[idx];
+    for(let k = 0; k < pg.length; k++){
+      const b = pg[k];
+      if(b.t === 'group'){
+        g.fillStyle = b.bg; g.fillRect(PM, y + 6, PCW, 34);
+        g.fillStyle = b.c; g.font = 'bold 21px ' + FONT;
+        g.fillText(b.s, PM + 12, y + 31);
+        y += GRP_H;
+      } else if(b.t === 'empty'){
+        g.fillStyle = '#b6bfcb'; g.font = '17px ' + FONT;
+        g.fillText(b.s, PM + 12, y + 22);
+        y += ROW_H;
+      } else {
+        g.fillStyle = '#aab3bf'; g.font = '15px ' + FONT;
+        g.fillText(String(b.i) + '.', PM, y + 22);
+        g.fillStyle = '#121a24';
+        pdfFitShrink(g, b.x.w, PM + 48, 212, y + 22, 21, 'bold', 12);
+        g.fillStyle = '#6b7684';
+        pdfFitShrink(g, b.x.ph ? ('/' + b.x.ph + '/') : '', PM + 268, 162, y + 22, 16, '', 11);
+        g.fillStyle = '#1b2430';
+        pdfFitShrink(g, b.x.tr || '', PM + 438, PCW - 438, y + 22, 17, '', 13);
+        y += ROW_H;
+      }
+    }
+    out.push({ bytes: pdfJpeg(cv), w: PX_W, h: PX_H });
+    cv.width = 0; cv.height = 0;   // 及时释放，避免 iPhone 上内存爆掉
+  }
+  return out;
+}
+
+function pdfBuild(imgs, wPt, hPt){
+  const enc = new TextEncoder();
+  const chunks = []; let pos = 0; const offs = {};
+  function add(b){
+    if(typeof b === 'string') b = enc.encode(b);
+    chunks.push(b); pos += b.length;
+  }
+  function obj(num, dict, stream){
+    offs[num] = pos;
+    if(stream){
+      add(num + ' 0 obj\r\n<<' + dict + ' /Length ' + stream.length + '>>\r\nstream\r\n');
+      add(stream); add('\r\nendstream\r\nendobj\r\n');
+    } else {
+      add(num + ' 0 obj\r\n<<' + dict + '>>\r\nendobj\r\n');
+    }
+  }
+  add('%PDF-1.4\r\n');
+  add(new Uint8Array([0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A]));
+  const n = imgs.length;
+  const kids = [];
+  for(let i = 0; i < n; i++) kids.push((3 + i*3) + ' 0 R');
+  obj(1, '/Type /Catalog /Pages 2 0 R');
+  obj(2, '/Type /Pages /Count ' + n + ' /Kids [' + kids.join(' ') + ']');
+  for(let i = 0; i < n; i++){
+    const im = imgs[i], pn = 3 + i*3, cn = 4 + i*3, xo = 5 + i*3;
+    obj(pn, '/Type /Page /Parent 2 0 R /MediaBox [0 0 ' + wPt + ' ' + hPt
+      + '] /Resources << /XObject << /Im0 ' + xo + ' 0 R >> >> /Contents ' + cn + ' 0 R');
+    obj(cn, '', enc.encode('q ' + wPt + ' 0 0 ' + hPt + ' 0 0 cm /Im0 Do Q'));
+    obj(xo, '/Type /XObject /Subtype /Image /Width ' + im.w + ' /Height ' + im.h
+      + ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode', im.bytes);
+  }
+  const total = 3 + n*3;
+  const xref = pos;
+  let x = 'xref\r\n0 ' + total + '\r\n0000000000 65535 f \r\n';
+  for(let k = 1; k < total; k++) x += String(offs[k]).padStart(10, '0') + ' 00000 n \r\n';
+  add(x);
+  add('trailer\r\n<< /Size ' + total + ' /Root 1 0 R >>\r\nstartxref\r\n' + xref + '\r\n%%EOF\r\n');
+  const buf = new Uint8Array(pos);
+  let o = 0;
+  for(let i = 0; i < chunks.length; i++){ buf.set(chunks[i], o); o += chunks[i].length; }
+  return new Blob([buf], { type: 'application/pdf' });
+}
+
 function listText(){
-  const L=[];
-  const fam_ = WORDS.filter(x=>has(fam,x.w));
-  const unk_ = WORDS.filter(x=>has(unk,x.w));
+  const {f,u} = pdfStore();
+  const L = [];
   L.push('CET-6 过级 2000 · 待攻克词表');
   L.push('');
-  L.push('【第一组 · 不熟】' + (fam_.length?('（'+fam_.length+' 词）'):'（空）'));
-  fam_.forEach((x,i)=>L.push((i+1)+'. '+x.w+(x.ph?' /'+x.ph+'/':'')+(x.tr?'  '+x.tr:'')));
+  L.push('【第一组 · 不熟】（' + f.length + ' 词）');
+  if(!f.length) L.push('（暂无记录）');
+  f.forEach((x,i)=>L.push((i+1) + '. ' + x.w + (x.ph ? ' /' + x.ph + '/' : '') + (x.tr ? '  ' + x.tr : '')));
   L.push('');
-  L.push('【第二组 · 完全不知道】' + (unk_.length?('（'+unk_.length+' 词）'):'（空）'));
-  unk_.forEach((x,i)=>L.push((i+1)+'. '+x.w+(x.ph?' /'+x.ph+'/':'')+(x.tr?'  '+x.tr:'')));
+  L.push('【第二组 · 完全不知道】（' + u.length + ' 词）');
+  if(!u.length) L.push('（暂无记录）');
+  u.forEach((x,i)=>L.push((i+1) + '. ' + x.w + (x.ph ? ' /' + x.ph + '/' : '') + (x.tr ? '  ' + x.tr : '')));
   return L.join('\n');
 }
+
 function copyText(txt){
-  const ta=document.createElement('textarea');
-  ta.value=txt; ta.style.position='fixed'; ta.style.top='-9999px'; ta.style.opacity='0';
+  const ta = document.createElement('textarea');
+  ta.value = txt; ta.style.position = 'fixed'; ta.style.top = '-9999px'; ta.style.opacity = '0';
   document.body.appendChild(ta); ta.focus(); ta.select();
-  let ok=false;
-  try { ok=document.execCommand('copy'); } catch(e){ ok=false; }
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch(e){ ok = false; }
   if(!ok && navigator.clipboard){
-    navigator.clipboard.writeText(txt).then(()=>{}).catch(()=>{});
-    ok=true;
+    navigator.clipboard.writeText(txt).then(function(){}).catch(function(){});
+    ok = true;
   }
   document.body.removeChild(ta);
   return ok;
 }
-$('btnExport').onclick = ()=>{
+
+function pdfFileName(){
+  const d = new Date(), p = function(n){ return n < 10 ? '0' + n : '' + n; };
+  return 'CET6-待攻克词表-' + d.getFullYear() + p(d.getMonth()+1) + p(d.getDate()) + '.pdf';
+}
+
+function exportPDF(){
+  const btn = $('btnExport'), tip = $('exportTip');
+  if(!btn || btn.disabled) return;
+  const old = btn.textContent;
+  btn.disabled = true; btn.textContent = '正在生成 PDF…';
+  if(tip){ tip.style.color = '#8792a2'; tip.textContent = '正在排版…'; }
+
+  setTimeout(function(){
+    try{
+      const pack = pdfBlocks();
+      const pages = pdfPlan(pack.B);
+      const meta = { total: pack.nf + pack.nu, nf: pack.nf, nu: pack.nu };
+      if(tip) tip.textContent = '正在渲染 ' + pages.length + ' 页…';
+      const imgs = pdfRenderPages(pages, meta);
+      const blob = pdfBuild(imgs, PDF_PW, PDF_PH);
+      const name = pdfFileName();
+      const kb = Math.round(blob.size / 1024);
+      const file = new File([blob], name, { type: 'application/pdf' });
+
+      // 1) iOS Safari / Android：优先走系统分享面板，可直接「存储到文件」
+      if(navigator.canShare && navigator.canShare({ files: [file] })){
+        navigator.share({ files: [file], title: name }).then(function(){
+          if(tip){ tip.style.color = '#189b57'; tip.textContent = '已生成 ' + name + '（' + pages.length + ' 页 / ' + kb + ' KB），在分享面板里选「存储到文件」'; }
+          btn.disabled = false; btn.textContent = old;
+        }).catch(function(){
+          pdfDownload(blob, name, pages.length, kb, tip, btn, old);
+        });
+        return;
+      }
+      pdfDownload(blob, name, pages.length, kb, tip, btn, old);
+    }catch(e){
+      if(tip){ tip.style.color = '#d64545'; tip.textContent = '生成失败：' + e.message; }
+      btn.disabled = false; btn.textContent = old;
+      alert('生成 PDF 失败：' + e.message + '\n\n请改用「复制词表文字」按钮。');
+    }
+  }, 40);
+}
+
+function pdfDownload(blob, name, pageCount, kb, tip, btn, old){
+  let ok = false;
+  try{
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = name; a.rel = 'noopener';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function(){ a.remove(); URL.revokeObjectURL(url); }, 30000);
+    ok = true;
+  }catch(e){ ok = false; }
+  if(tip){
+    tip.style.color = ok ? '#189b57' : '#d64545';
+    tip.textContent = '已生成 ' + name + '（' + pageCount + ' 页 / ' + kb + ' KB）';
+  }
+  btn.disabled = false; btn.textContent = old;
+  if(IN_WX){
+    setTimeout(function(){
+      alert('PDF 已生成：' + name + '\n' + pageCount + ' 页，' + kb + ' KB\n\n'
+        + '微信里可能不会自动保存文件。如果没反应：\n'
+        + '① 点右上角「…」→「在浏览器打开」，再点一次导出\n'
+        + '② 或点下面的「复制词表文字」，粘贴到备忘录/发给文件传输助手');
+    }, 120);
+  }
+}
+
+/* 列表页可以从任何地方进入，返回时回到原处 */
+let listBack = 'sDone';
+function openList(){
+  listBack = !$('sCard').classList.contains('hidden') ? 'sCard'
+           : !$('sStart').classList.contains('hidden') ? 'sStart' : 'sDone';
   buildList();
-  if(canPrint()){ window.print(); return; }
-  alert('微信里不能直接导出 PDF。\n\n两个办法：\n1）点右上角「…」→「在浏览器打开」，再点导出（Safari 里可存为 PDF）\n2）回到上一页点「复制词表文字」，粘贴到备忘录里\n\n现在为你复制词表文字。');
-  copyText(listText());
-};
-$('btnCopy').onclick = ()=>{
+  show('sList');
+}
+$('btnToList').onclick = openList;
+$('btnList2').onclick  = openList;
+$('btnExport').onclick = exportPDF;
+$('btnCopy').onclick   = function(){
   const ok = copyText(listText());
   const tip = $('exportTip');
-  if(tip){ tip.textContent = ok ? '已复制，去微信/备忘录粘贴即可' : '复制失败，请长按下方词表手动选择'; tip.style.color = ok ? '#189b57' : '#d64545'; }
+  if(tip){
+    tip.textContent = ok ? '已复制两组词表，去微信/备忘录粘贴即可' : '复制失败，请长按下方词表手动选择';
+    tip.style.color = ok ? '#189b57' : '#d64545';
+  }
 };
-$('btnBackDone').onclick   = ()=> gotoDone();
+$('btnBackDone').onclick   = ()=>{ if(listBack==='sCard'){ show('sCard'); if(queue.length) render(); } else if(listBack==='sStart'){ show('sStart'); } else gotoDone(); };
 $('btnRedo').onclick       = ()=>{
   const set={}; fam.concat(unk).forEach(w=>set[w]=1);
   startRound(WORDS.filter(x=>set[x.w]));
